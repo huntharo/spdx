@@ -13,6 +13,21 @@ pub struct NgramSet {
     pub(crate) size: usize,
 }
 
+/// Each pair from consecutive split(' ') fields is already contiguous.
+/// Byte offsets advance by the word length and one ASCII separator.
+pub(super) fn word_pairs(text: &str) -> impl Iterator<Item = &str> {
+    let mut words = text.split(' ');
+    let mut previous = words.next().unwrap();
+    let mut start = 0;
+    words.map(move |word| {
+        let next = start + previous.len() + 1;
+        let pair = &text[start..next + word.len()];
+        start = next;
+        previous = word;
+        pair
+    })
+}
+
 impl NgramSet {
     #[inline]
     pub fn new(n: u8) -> Self {
@@ -31,6 +46,17 @@ impl NgramSet {
     }
 
     pub fn analyze(&mut self, s: &str) {
+        if self.n == 2 {
+            for pair in word_pairs(s) {
+                if let Some(count) = self.map.get_mut(pair) {
+                    *count += 1;
+                    self.size += 1;
+                } else {
+                    self.add_gram(pair.to_owned());
+                }
+            }
+            return;
+        }
         let words = s.split(' ');
 
         let mut deque: VecDeque<&str> = VecDeque::with_capacity(self.n as usize);
@@ -110,7 +136,11 @@ impl NgramSet {
             matches += min(*count, y.get(gram));
         }
 
-        (2.0 * matches as f32) / ((self.len() + other.len()) as f32)
+        Self::dice_score(matches, self.len(), other.len())
+    }
+
+    pub(super) fn dice_score(matches: u32, left: usize, right: usize) -> f32 {
+        (2.0 * matches as f32) / ((left + right) as f32)
     }
 }
 
@@ -139,6 +169,18 @@ mod tests {
         let set = NgramSet::new(2);
         assert_eq!(set.size, 0);
         assert_eq!(set.n, 2);
+    }
+
+    #[test]
+    fn adjacent_slices_match_split_fields() {
+        for text in ["", " ", "  ", " a  b ", "a b a b", "é 中文  ß", "a\tb c"] {
+            let fields: Vec<_> = text.split(' ').collect();
+            let mut expected = NgramSet::new(2);
+            for words in fields.windows(2) {
+                expected.add_gram(words.join(" "));
+            }
+            assert_eq!(NgramSet::from_str(text, 2), expected);
+        }
     }
 
     #[test]
