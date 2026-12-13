@@ -1,12 +1,24 @@
 // Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, fmt};
+mod index;
+
+use index::Index;
+use std::{
+    borrow::Cow,
+    fmt,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use crate::detection::{
     Store,
     detect::Match,
     license::{LicenseType, TextData},
+    ngram::NgramSet,
+    preproc,
 };
 
 /// A struct describing a license that was identified, as well as its type.
@@ -82,6 +94,8 @@ pub struct ContainedResult<'a> {
 /// ```
 pub struct Scanner<'a> {
     store: &'a Store,
+    calls: AtomicUsize,
+    index: OnceLock<Index<'a>>,
     mode: ScanMode,
     confidence_threshold: f32,
     shallow_limit: f32,
@@ -131,6 +145,8 @@ impl<'a> Scanner<'a> {
     pub fn with_scan_mode(store: &'a Store, mode: ScanMode) -> Self {
         Self {
             store,
+            calls: AtomicUsize::new(0),
+            index: OnceLock::new(),
             mode,
             confidence_threshold: 0.9,
             shallow_limit: 0.99,
@@ -204,6 +220,54 @@ impl Scanner<'_> {
     }
 
     fn scan_elimination(&'_ self, text: &TextData) -> ScanResult<'_> {
+        if let Some(result) = self
+            .pair_index()
+            .and_then(|index| index.find(text, self.confidence_threshold))
+        {
+            return result;
+        }
+        self.analyze_elimination(text)
+    }
+
+    // Avoid paying the catalog construction cost for short batches. The
+    // counter only controls when to build. OnceLock publishes the index.
+    fn pair_index(&self) -> Option<&Index<'_>> {
+        if self.optimize || !matches!(self.mode, ScanMode::Elimination) {
+            return None;
+        }
+        if let Some(index) = self.index.get() {
+            return Some(index);
+        }
+        if self.calls.fetch_add(1, Ordering::Relaxed) < 64 {
+            return None;
+        }
+        Some(self.index.get_or_init(|| Index::build(self.store)))
+    }
+
+    /// Scan raw text with the same settings as [`Self::scan`] on a new
+    /// [`TextData`]. Reuse the scanner across inputs to amortize indexing.
+    /// For whole-text matches, only word pairs in the catalog need counts.
+    pub fn scan_str(&self, raw: &str) -> ScanResult<'_> {
+        if self.optimize || !matches!(self.mode, ScanMode::Elimination) {
+            return self.scan(&TextData::new(raw));
+        }
+        let Some(index) = self.pair_index() else {
+            return self.analyze_elimination(&TextData::new(raw));
+        };
+        let processed = preproc::apply_aggressive(&preproc::apply_normalizers(raw).join("\n"));
+        if let Some(result) = index.stream(&processed, self.confidence_threshold) {
+            return result;
+        }
+        // Keep the same normalization on ties, including prefix decisions.
+        self.analyze_elimination(&TextData {
+            match_data: NgramSet::from_str(&processed, 2),
+            lines_view: (0, 0),
+            lines_normalized: vec![],
+            text_processed: processed,
+        })
+    }
+
+    fn analyze_elimination(&self, text: &TextData) -> ScanResult<'_> {
         let mut analysis = self.store.analyze(text);
         let score = analysis.score;
         let mut license = None;

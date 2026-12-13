@@ -47,18 +47,18 @@ pub const PREPROC_AGGRESSIVE: [&PreprocFn; 8] = [
 ];
 
 pub fn apply_normalizers(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let mut out = Cow::from(line);
-        for preproc in &PREPROC_NORMALIZE {
-            out = preproc(out);
-        }
-        lines.push(out.into());
-    }
-    lines
+    text.split('\n').map(normalize_line).collect()
 }
 
 pub fn apply_aggressive(text: &str) -> String {
+    if text.is_ascii() {
+        ascii_aggressive(text)
+    } else {
+        original_aggressive(text)
+    }
+}
+
+fn original_aggressive(text: &str) -> String {
     let mut out = text.into();
     for preproc in &PREPROC_AGGRESSIVE {
         out = preproc(out);
@@ -67,6 +67,103 @@ pub fn apply_aggressive(text: &str) -> String {
 }
 
 // Line-by-line normalizers
+
+// Fast paths for the exact ASCII subsets of the existing normalizers.
+fn normalize_line(line: &str) -> String {
+    if !line.is_ascii() {
+        return original_line(line);
+    }
+    let mut out = Vec::with_capacity(line.len());
+    for byte in line.bytes() {
+        let mapped = match byte {
+            // ASCII outside Unicode word, whitespace, and punctuation.
+            0..=8
+            | 14..=31
+            | 127
+            | b'$'
+            | b'+'
+            | b'<'
+            | b'='
+            | b'>'
+            | b'^'
+            | b'`'
+            | b'|'
+            | b'~' => continue,
+            // The regex parses \x2044 as a space and two literal 4s.
+            b' ' | b'\t' | b'/' | b'\\' | b'4' => b' ',
+            b'"' | b'\'' => b'\'',
+            b'[' | b'{' => b'(',
+            b']' | b'}' => b')',
+            _ => byte,
+        };
+        if matches!(mapped, b' ' | b'\'' | b'-' | b'(' | b')' | b'_') && out.last() == Some(&mapped)
+        {
+            continue;
+        }
+        if out.is_empty() && (mapped.is_ascii_whitespace() || mapped == 11) {
+            continue;
+        }
+        out.push(mapped);
+    }
+    // Junk removal can reveal a URL. Even a partial URL prefix takes the
+    // original path, where URL replacement precedes punctuation folding.
+    let mut out = String::from_utf8(out).unwrap();
+    if out.contains("http") {
+        return original_line(line);
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+fn original_line(line: &str) -> String {
+    let mut out = Cow::from(line);
+    for p in &PREPROC_NORMALIZE {
+        out = p(out);
+    }
+    out.into_owned()
+}
+
+fn ascii_aggressive(input: &str) -> String {
+    let input = remove_common_tokens(Cow::Borrowed(input));
+    let mut out = String::with_capacity(input.len());
+    let mut newlines = 0;
+    for b in input.bytes() {
+        match b {
+            b'\n' | b'\r' | 11 | 12 => {
+                if newlines < 2 {
+                    out.push('\n');
+                    newlines += 1;
+                }
+            }
+            _ => {
+                newlines = 0;
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'\t') {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        }
+    }
+    let out = remove_title_line(Cow::Owned(out));
+    let out = if out.contains("copyright") {
+        remove_copyright_statements(out)
+    } else {
+        out
+    };
+    let mut result = String::with_capacity(out.len());
+    let mut gap = false;
+    for byte in out.bytes() {
+        if byte.is_ascii_whitespace() {
+            gap = !result.is_empty();
+        } else {
+            if gap {
+                result.push(' ');
+            }
+            result.push(byte as char);
+            gap = false;
+        }
+    }
+    result
+}
 
 fn normalize_unicode(input: Cow<'_, str>) -> Cow<'_, str> {
     input.nfc().collect::<String>().into()
@@ -172,6 +269,14 @@ fn lcs_substr<'a>(f_line: &'a str, s_line: &'a str) -> &'a str {
 fn remove_common_tokens(input: Cow<'_, str>) -> Cow<'_, str> {
     let mut l_iter = input.split('\n');
 
+    // Equal-frequency prefixes depend on randomized iteration order. Compare
+    // the reference and fast pipelines using the same seed in unit tests.
+    #[cfg(test)]
+    static SEED: LazyLock<std::collections::hash_map::RandomState> =
+        LazyLock::new(std::collections::hash_map::RandomState::new);
+    #[cfg(test)]
+    let mut prefix_counts = HashMap::<_, u32>::with_hasher(SEED.clone());
+    #[cfg(not(test))]
     let mut prefix_counts = HashMap::<_, u32>::new();
 
     // pass 1: iterate through the text to record common prefixes
@@ -422,5 +527,55 @@ mod tests {
             text_lines, normalized_lines,
             "normalizers shouldnt change line counts"
         );
+    }
+}
+
+#[cfg(test)]
+mod fast_test {
+    use super::*;
+
+    #[test]
+    fn ascii_lines_match_regex_chain() {
+        for a in 0..=127_u8 {
+            for b in 0..=127_u8 {
+                let text = format!("  ab{}{}4{{ []\t--- c {}", a as char, b as char, b as char);
+                assert_eq!(normalize_line(&text), original_line(&text), "{text:?}");
+            }
+        }
+        for line in [
+            "h+t=t$p://site",
+            "https://foo",
+            "http://a4b.c/1//2 https://foo?a=b#c",
+            " https://e\u{301}.example/\u{a0} ",
+            "a\x0b\t\x0c\\/ 4   \r",
+            "「Mix」—‘quoted’…𝜋",
+            "© mixed text",
+            "''''\t\t",
+            "𝜋",
+        ] {
+            assert_eq!(normalize_line(line), original_line(line));
+        }
+    }
+
+    #[test]
+    fn aggressive_matches_regex_chain() {
+        for text in [
+            "license\n\nhello",
+            "Copyright me\n\nbody",
+            "AAA\n\n\nfoo",
+            "AB___CD\n---\n\n\tXYZ",
+            "",
+            "one\ttwo",
+            "My LICENSE version 1.2 copyright holder\r\nbody",
+            "abcde foo\nabcde bar\nabcde baz",
+            "Copyright 2024 A\n\nCOPYRIGHT B\n\nbody",
+            "copyright c 1900 bla",
+        ] {
+            assert_eq!(ascii_aggressive(text), original_aggressive(text));
+        }
+        for a in 0..=127_u8 {
+            let t = format!("ab\n{}\n\ncd!", a as char);
+            assert_eq!(ascii_aggressive(&t), original_aggressive(&t), "{t:?}");
+        }
     }
 }
